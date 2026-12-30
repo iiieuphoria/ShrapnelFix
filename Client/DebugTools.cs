@@ -1,7 +1,7 @@
 using System.Reflection;
 using EFT;
 using EFT.Ballistics;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -10,6 +10,8 @@ namespace ShrapnelFix
     // F: draws recent fragment rays with GL (Debug.DrawLine doesn't render in builds).
     internal class DebugLines : MonoBehaviour
     {
+        public DebugLines(System.IntPtr pointer) : base(pointer) { }
+
         internal static readonly Color Band = Color.green;
         internal static readonly Color Stray = Color.yellow;
         internal static readonly Color Aimed = Color.red;

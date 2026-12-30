@@ -1,0 +1,71 @@
+{
+  // ShrapnelFix server mod. Needs the ShrapnelFix client plugin (BepInEx/plugins/ShrapnelFix) on every machine.
+  // Restart the server after editing; clients pick up ClientSettings at their next game start.
+
+  // Fragment ammo stats, multiplied once at server start (1.0 = vanilla), rounded to whole numbers.
+  // Vanilla fragment penetration is 3-15, so almost any armor stops it: hits on plates/helmets only do armor damage.
+  // Penetration 2.0 lets fragments sometimes get through class 2-3 armor; class 4+ still stops them.
+  // Each fragment type is shared by several grenades (listed in Name).
+  "FragmentStats": {
+    "Enabled": true,
+    "Fragments": [
+      { "Name": "F-1 type: F-1, RGO, VOG-25 Khattabka, 40mm VOG-25, M433 (vanilla 40 dmg / 15 pen)", "Id": "63b35f281745dd52341e5da7", "Damage": 1.0, "Penetration": 2.0, "ArmorDamage": 1.0 },
+      { "Name": "RGD-5 type: RGD-5, RGN, VOG-17 Khattabka (vanilla 55 dmg / 10 pen)", "Id": "5996f6cb86f774678763a6ca", "Damage": 1.0, "Penetration": 2.0, "ArmorDamage": 1.0 },
+      { "Name": "M67 type: M67, 40x46 M381/M386/M406/M441 (vanilla 45 dmg / 12 pen)", "Id": "5996f6fc86f7745e585b4de3", "Damage": 1.0, "Penetration": 2.0, "ArmorDamage": 1.0 },
+      { "Name": "VOG-30 (vanilla 40 dmg / 15 pen)", "Id": "67ade494d748873e5f0161df", "Damage": 1.0, "Penetration": 2.0, "ArmorDamage": 1.0 },
+      { "Name": "V40 Mini (vanilla 25 dmg / 3 pen)", "Id": "67654a6759116d347b0bfb86", "Damage": 1.0, "Penetration": 2.0, "ArmorDamage": 1.0 }
+    ]
+  },
+
+  // Sent to every client at game start so all FIKA machines (host, headless, players) play by the same rules.
+  // These override each player's BepInEx config for the session and show read-only in F12.
+  // Delete a line to let players set it themselves. Names must match the F12 names exactly.
+  // "5. Performance" and "7. Debug" are left out on purpose: they're per-machine.
+  "ClientSettings": {
+    "Enforce": true,
+    "Values": {
+      "1. General": {
+        "Enabled": true,
+        "Disabled maps": "",
+        "Include 40mm/30mm launcher rounds": true,
+        "Global lethality multiplier": 1.0
+      },
+      "2. Origin": {
+        "Origin lift (m)": 0.3,
+        "Lift blast origin too": false,
+        "Fix ground detection": true
+      },
+      "3. Spray": {
+        "Reshape random spray": true,
+        "Fragment count scale": 1.0,
+        "Max fragments per explosion": 100,
+        "Band min elevation (deg)": -5.0,
+        "Band max elevation (deg)": 25.0,
+        "Fraction in band": 0.85,
+        "Align band to slopes": true,
+        "Airburst down bias": 0.5,
+        "Launcher rounds spray away from walls": true,
+        "Speed factor min": 0.8,
+        "Speed factor max": 1.0
+      },
+      "4. Aimed fragments": {
+        "Aimed fragment multiplier": 2.0,
+        "Aim along feet-to-head line": true
+      },
+      "6. Per-grenade multipliers": {
+        "F-1": 1.0,
+        "RGD-5": 1.0,
+        "M67": 1.0,
+        "RGN": 1.0,
+        "RGO": 1.0,
+        "VOG-17 Khattabka": 1.0,
+        "VOG-25 Khattabka": 1.0,
+        "V40 Mini": 1.0,
+        "40mm VOG-25": 1.0,
+        "30x29mm VOG-30": 1.0,
+        "40x46mm M433 HEDP": 1.0,
+        "40x46mm HE (M381, M386, M406, M441)": 1.0
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <UseManagedJson>true</UseManagedJson>
+  </PropertyGroup>
+  <Import Project="..\..\_template-5.0\Client.props" />
+  <PropertyGroup>
+    <AssemblyName>ShrapnelFix</AssemblyName>
+    <RootNamespace>ShrapnelFix</RootNamespace>
+    <Version>5.0.0</Version>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+  </PropertyGroup>
+</Project>

@@ -5,12 +5,20 @@ using Comfort.Common;
 using EFT;
 using EFT.Ballistics;
 using EFT.InventoryLogic;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 using Random = UnityEngine.Random;
 
 namespace ShrapnelFix
 {
+    internal enum SprayMode
+    {
+        Ground,  // < 0.3 m above a floor: lifted origin, human-height band
+        Air,     // 0.3-2 m up: plain sphere
+        HighAir, // > 2 m up or nothing below: sphere with down bias
+        Surface, // launcher round on a wall/ceiling: hemisphere facing away from it
+    }
+
     // State for the explosion currently inside ExplosionSharedMethods.Explosion. That method runs synchronously on the
     // main thread and calls AffectPlayersShared and SpawnRandomFragments before returning, so one static slot is enough.
     internal static class Blast
@@ -21,14 +29,15 @@ namespace ShrapnelFix
         internal static Vector3 Origin;    // lifted point fragments are fired from (stays set for the hit log)
         internal static float Height;      // distance to the floor below, +inf if none within the probe
         internal static float Lift;
-        internal static bool Ground;
-        internal static bool HighAir;
+        internal static SprayMode Mode;
+        internal static Quaternion Frame;  // rotates world-up onto the spray's "up" (slope normal, wall normal)
+        internal static bool VisualOnly;   // another human's grenade in FIKA: hits don't count here
         internal static float Multiplier;  // global x per-grenade
         internal static int ExtraAimed;
         internal static int RandomCount;
     }
 
-    // A + B + E: filter, classify ground/air, lift the origin. D: extra aimed fragments in the postfix.
+    // A, B, E + 4-7: filter, classify, orient and lift. D: extra aimed fragments in the postfix.
     internal class ExplosionPatch : ModulePatch
     {
         private const float GroundThreshold = 0.3f;  // vanilla: ground burst if a floor is within 0.3 m
@@ -36,6 +45,8 @@ namespace ShrapnelFix
         private const float ProbeStartOffset = 0.1f; // start above the point so impact rounds sitting on a surface still see it
         private const float HighAirHeight = 2f;      // above head height: airburst down bias applies
         private const float CeilingClearance = 0.05f;
+        private const float FeetCheckRadius = 0.05f;
+        private const float MaxSlopeAngle = 35f;     // steeper "floors" are walls/rubble, keep the band level
         private const int MaxExtraAimedPerTarget = 4;
         private const float AimJitter = 0.3f;
 
@@ -43,17 +54,23 @@ namespace ShrapnelFix
             typeof(ExplosionSharedMethods).GetMethod(nameof(ExplosionSharedMethods.Explosion));
 
         [PatchPrefix]
-        public static void Prefix(IExplosiveItem grenadeItem, ref Vector3 explosionPosition)
+        public static void Prefix(IExplosiveItem grenadeItem, ref Vector3 explosionPosition, int playerRaidIDWhoThrew)
         {
             Blast.Active = false;
             if (!Plugin.Enabled.Value || grenadeItem == null || grenadeItem.IsDummy || grenadeItem.FragmentsCount <= 0) return;
 
             string templateId;
+            bool launcherRound = false;
             if (grenadeItem is ThrowWeap grenade) templateId = grenade.TemplateId.ToString();
-            else if (grenadeItem is ExplosiveAmmoComponent round && Plugin.IncludeLauncherRounds.Value) templateId = (round.Template as ItemTemplate)?._id.ToString() ?? "";
+            else if (grenadeItem is ExplosiveAmmoComponent round && Plugin.IncludeLauncherRounds.Value)
+            {
+                templateId = (round.Template as ItemTemplate)?._id.ToString() ?? "";
+                launcherRound = true;
+            }
             else return; // landmines, artillery, scripted map explosions
 
-            if (Plugin.IsMapDisabled(Singleton<GameWorld>.Instance?.LocationId)) return;
+            GameWorld world = Singleton<GameWorld>.Instance;
+            if (Plugin.IsMapDisabled(world?.LocationId)) return;
 
             Vector3 pos = explosionPosition;
             int solidMask = LayersMaskController.TerrainLowPoly | LayersMaskController.HighPolyWithTerrainMask;
@@ -62,26 +79,49 @@ namespace ShrapnelFix
             bool fix = Plugin.FixGroundDetection.Value;
             float start = fix ? ProbeStartOffset : 0f;
             int floorMask = fix ? solidMask : (int)LayersMaskController.TerrainLowPoly;
-            float height = Physics.Raycast(pos + Vector3.up * start, Vector3.down, out RaycastHit floor, ProbeLength + start, floorMask, QueryTriggerInteraction.Ignore)
-                ? Mathf.Max(0f, floor.distance - start)
-                : float.PositiveInfinity;
+            bool hitFloor = Physics.Raycast(pos + Vector3.up * start, Vector3.down, out RaycastHit floor, ProbeLength + start, floorMask, QueryTriggerInteraction.Ignore);
+            float height = hitFloor ? Mathf.Max(0f, floor.distance - start) : float.PositiveInfinity;
 
-            bool ground = height < GroundThreshold;
+            SprayMode mode = height < GroundThreshold ? SprayMode.Ground : height > HighAirHeight ? SprayMode.HighAir : SprayMode.Air;
+            Quaternion frame = Quaternion.identity;
 
-            // A: lift ground bursts, but never through a table or ceiling.
-            float lift = ground ? Plugin.OriginLift.Value : 0f;
+            // 6: tilt the band with the ground.
+            if (mode == SprayMode.Ground && hitFloor && Plugin.AlignToSlope.Value && Vector3.Angle(Vector3.up, floor.normal) <= MaxSlopeAngle)
+            {
+                frame = Quaternion.FromToRotation(Vector3.up, floor.normal);
+            }
+
+            // 7: launcher round on a wall or ceiling (floor hits are ground bursts already).
+            if (mode != SprayMode.Ground && launcherRound && Plugin.WallBursts.Value && LauncherImpactPatch.TryGetNormal(pos, out Vector3 surfaceNormal))
+            {
+                mode = SprayMode.Surface;
+                frame = Quaternion.FromToRotation(Vector3.up, surfaceNormal);
+            }
+
+            // A: lift ground bursts, but never through a table or ceiling...
+            float lift = mode == SprayMode.Ground ? Plugin.OriginLift.Value : 0f;
             if (lift > 0f && Physics.Raycast(pos, Vector3.up, out RaycastHit ceiling, lift + CeilingClearance, solidMask, QueryTriggerInteraction.Ignore))
             {
                 lift = Mathf.Max(0f, ceiling.distance - CeilingClearance);
             }
+            // 4: ...and not into the legs of someone standing on it: fragments starting inside a hitbox can't hit it.
+            if (lift > 0f && Physics.CheckSphere(pos + Vector3.up * lift, FeetCheckRadius,
+                    LayersMaskController.PlayerMask | LayersMaskController.HitColliderMask, QueryTriggerInteraction.Collide))
+            {
+                lift = 0f;
+            }
+
+            // 5: in FIKA another human's fragment hits are only applied on their machine (see README).
+            IObserverToPlayerBridge thrower = world?.GetEverExistedBridgeByRaidID(playerRaidIDWhoThrew);
 
             Blast.TemplateId = templateId;
             Blast.Original = pos;
             Blast.Origin = pos + Vector3.up * lift;
             Blast.Height = height;
             Blast.Lift = lift;
-            Blast.Ground = ground;
-            Blast.HighAir = height > HighAirHeight;
+            Blast.Mode = mode;
+            Blast.Frame = frame;
+            Blast.VisualOnly = Plugin.SkipRemoteExtras.Value && thrower != null && !thrower.IsAI && thrower.iPlayer != null && !thrower.iPlayer.IsYourPlayer;
             Blast.Multiplier = Plugin.GlobalMultiplier.Value * Plugin.GrenadeMultiplier(templateId);
             Blast.ExtraAimed = 0;
             Blast.RandomCount = -1; // -1 = vanilla spray
@@ -92,31 +132,34 @@ namespace ShrapnelFix
         }
 
         [PatchPostfix]
-        public static void Postfix(IExplosiveItem grenadeItem, string playerProfileIDWhoThrew, IBallisticsCalculator ballisticsCalculator, Item originalWeaponItem)
+        public static void Postfix(IExplosiveItem grenadeItem, int playerRaidIDWhoThrew, IBallisticsCalculator ballisticsCalculator, Item originalWeaponItem)
         {
             if (!Blast.Active) return;
             Blast.Active = false;
 
-            try
+            if (!Blast.VisualOnly)
             {
-                FireExtraAimed(grenadeItem, playerProfileIDWhoThrew, ballisticsCalculator, originalWeaponItem);
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError($"ShrapnelFix: extra aimed fragments failed: {ex}");
+                try
+                {
+                    FireExtraAimed(grenadeItem, playerRaidIDWhoThrew, ballisticsCalculator, originalWeaponItem);
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError($"ShrapnelFix: extra aimed fragments failed: {ex}");
+                }
             }
 
             if (Plugin.DebugLog.Value)
             {
-                string mode = Blast.Ground ? "ground" : Blast.HighAir ? "high-air" : "air";
-                Logger.LogInfo($"[explosion] {Blast.TemplateId} {mode} height={Blast.Height:F2} lift={Blast.Lift:F2} mult={Blast.Multiplier:F2} " +
-                               $"targets={ExplosionSharedMethods._playerBuffer.Count} extraAimed={Blast.ExtraAimed} random={(Blast.RandomCount < 0 ? "vanilla" : Blast.RandomCount.ToString())}");
+                Logger.LogInfo($"[explosion] {Blast.TemplateId} {Blast.Mode}{(Blast.VisualOnly ? " (other player's, visual only)" : "")} " +
+                               $"height={Blast.Height:F2} lift={Blast.Lift:F2} mult={Blast.Multiplier:F2} targets={ExplosionSharedMethods._playerBuffer.Count} " +
+                               $"extraAimed={Blast.ExtraAimed} random={(Blast.RandomCount < 0 ? "vanilla" : Blast.RandomCount.ToString())}");
             }
         }
 
         // D: vanilla gives each player in range share = FragmentsCount / (2*pi*d^2), clamped to 3, and fires 0-2 shots at
         // feet + 0.8 m from it. We add (multiplier - 1) x share more, using stochastic rounding so small shares still count.
-        private static void FireExtraAimed(IExplosiveItem grenadeItem, string profileId, IBallisticsCalculator calculator, Item weapon)
+        private static void FireExtraAimed(IExplosiveItem grenadeItem, int raidId, IBallisticsCalculator calculator, Item weapon)
         {
             float extraFactor = Plugin.AimedMultiplier.Value * Blast.Multiplier - 1f;
             if (extraFactor <= 0f) return;
@@ -136,7 +179,7 @@ namespace ShrapnelFix
                 {
                     ammo ??= grenadeItem.CreateFragment();
                     Vector3 dir = (AimPoint(target, share) - Blast.Origin).normalized;
-                    Fragments.Fire(calculator, ammo, Blast.Origin, dir, profileId, weapon, 1f, DebugLines.Aimed);
+                    Fragments.Fire(calculator, ammo, Blast.Origin, dir, raidId, weapon, 1f, DebugLines.Aimed);
                     Blast.ExtraAimed++;
                 }
             }
@@ -167,29 +210,61 @@ namespace ShrapnelFix
         }
     }
 
+    // 7: launcher rounds explode at hit point + 8 cm along the surface normal, but the normal isn't passed on to
+    // ExplosionSharedMethods. Remember it for the (synchronous) call that follows. Hand grenades pass a fixed
+    // +8 cm up shift here too; only launcher rounds use the stored normal.
+    internal class LauncherImpactPatch : ModulePatch
+    {
+        private static Vector3 _position;
+        private static Vector3 _normal;
+        private static int _frame = -1;
+
+        protected override MethodBase GetTargetMethod() =>
+            typeof(Grenade).GetMethod(nameof(Grenade.Explosion), BindingFlags.Public | BindingFlags.Static);
+
+        [PatchPrefix]
+        public static void Prefix(Vector3 grenadePosition, Vector3 shift)
+        {
+            if (shift.sqrMagnitude < 1e-6f) return;
+            _position = grenadePosition + shift;
+            _normal = shift.normalized;
+            _frame = Time.frameCount;
+        }
+
+        internal static bool TryGetNormal(Vector3 explosionPosition, out Vector3 normal)
+        {
+            normal = _normal;
+            return _frame == Time.frameCount && explosionPosition == _position;
+        }
+    }
+
     // C: replaces vanilla's random spray (min(30, FragmentsCount) minus aimed, uniform hemisphere) with ours.
+    // 5.0: Explosion has its own copy of SpawnRandomFragments, so a patch on that never runs. The coroutine it starts still
+    // makes its first step here, inside Explosion, before any fragment is fired.
     internal class SpawnRandomFragmentsPatch : ModulePatch
     {
         protected override MethodBase GetTargetMethod() =>
-            typeof(ExplosionSharedMethods).GetMethod(nameof(ExplosionSharedMethods.SpawnRandomFragments));
+            typeof(ExplosionSharedMethods._SpawnRandomFragments_d__18).GetMethod(nameof(ExplosionSharedMethods._SpawnRandomFragments_d__18.MoveNext));
 
         [PatchPrefix]
-        public static bool Prefix(ref IEnumerator __result, ref bool groundExpl, ref bool skyExpl, IBallisticsCalculator calculator,
-            IExplosiveItem grenadeItem, Vector3 grenadePosition, string playerProfileID, Item originalWeaponItem)
+        public static bool Prefix(ExplosionSharedMethods._SpawnRandomFragments_d__18 __instance, ref bool __result)
         {
-            if (!Blast.Active || grenadePosition != Blast.Origin) return true;
+            if (!Blast.Active || __instance.__1__state != 0 || __instance.grenadePosition != Blast.Origin) return true;
 
-            if (!Plugin.ReshapeSpray.Value)
+            if (!Plugin.ReshapeSpray.Value || Blast.VisualOnly)
             {
                 // Vanilla spray, but our classification: vanilla's own 0.3 m check ran from the lifted point.
-                groundExpl = Blast.Ground;
-                skyExpl = float.IsPositiveInfinity(Blast.Height);
+                __instance.groundExpl = Blast.Mode == SprayMode.Ground;
+                __instance.skyExpl = float.IsPositiveInfinity(Blast.Height);
                 return true;
             }
 
+            IExplosiveItem grenadeItem = __instance.grenadeItem;
             int count = Mathf.Clamp(Mathf.RoundToInt(grenadeItem.FragmentsCount * Plugin.CountScale.Value * Blast.Multiplier), 0, Plugin.MaxFragments.Value);
             Blast.RandomCount = count;
-            __result = Fragments.Spray(count, Blast.Ground, Blast.HighAir, calculator, grenadeItem, grenadePosition, playerProfileID, originalWeaponItem);
+            StaticManager.Instance.StartCoroutine(Fragments.Spray(count, Blast.Mode, Blast.Frame, __instance.calculator, grenadeItem,
+                __instance.grenadePosition, __instance.playerProfileID, __instance.originalWeaponItem));
+            __result = false; // vanilla's own spray is over
             return false;
         }
     }
@@ -199,15 +274,15 @@ namespace ShrapnelFix
         private static int _budgetFrame = -1;
         private static int _budgetUsed;
 
-        internal static void Fire(IBallisticsCalculator calculator, Ammo ammo, Vector3 origin, Vector3 dir, string profileId, Item weapon, float speedFactor, Color debugColor)
+        internal static void Fire(IBallisticsCalculator calculator, Ammo ammo, Vector3 origin, Vector3 dir, int raidId, Item weapon, float speedFactor, Color debugColor)
         {
-            calculator.Shoot(ammo, origin, dir, 1, profileId, weapon, speedFactor, 0);
+            calculator.Shoot(ammo, origin, dir, 1, raidId, weapon, speedFactor, 0);
             if (Plugin.DebugDraw.Value) DebugLines.AddRay(origin, dir, debugColor);
         }
 
         // Blast state is passed in, not read live: the coroutine outlives this explosion.
-        internal static IEnumerator Spray(int count, bool ground, bool highAir, IBallisticsCalculator calculator, IExplosiveItem grenadeItem,
-            Vector3 origin, string profileId, Item weapon)
+        internal static IEnumerator Spray(int count, SprayMode mode, Quaternion frame, IBallisticsCalculator calculator, IExplosiveItem grenadeItem,
+            Vector3 origin, int raidId, Item weapon)
         {
             Ammo ammo = grenadeItem.CreateFragment();
             float sinMin = Mathf.Sin(Plugin.MinElevation.Value * Mathf.Deg2Rad);
@@ -226,22 +301,23 @@ namespace ShrapnelFix
                     continue;
                 }
 
-                // Sampling sin(elevation) uniformly gives an even spread per solid angle, same as vanilla's sphere.
+                // Sampled in the spray's own frame ("up" = slope/wall normal). Sampling sin(elevation) uniformly gives an
+                // even spread per solid angle, same as vanilla's sphere.
                 float sinEl;
-                bool inBand = ground && Random.value < Plugin.BandFraction.Value;
+                bool inBand = mode == SprayMode.Ground && Random.value < Plugin.BandFraction.Value;
                 if (inBand) sinEl = Random.Range(sinMin, sinMax);
-                else if (ground) sinEl = Random.value; // upper hemisphere, like vanilla ground bursts
+                else if (mode == SprayMode.Ground || mode == SprayMode.Surface) sinEl = Random.value; // outward hemisphere
                 else
                 {
                     sinEl = Random.Range(-1f, 1f);
-                    if (highAir && sinEl > 0f && Random.value < Plugin.AirburstDownBias.Value) sinEl = -sinEl;
+                    if (mode == SprayMode.HighAir && sinEl > 0f && Random.value < Plugin.AirburstDownBias.Value) sinEl = -sinEl;
                 }
 
                 float azimuth = Random.value * 2f * Mathf.PI;
                 float horizontal = Mathf.Sqrt(1f - sinEl * sinEl);
-                var dir = new Vector3(horizontal * Mathf.Cos(azimuth), sinEl, horizontal * Mathf.Sin(azimuth));
+                Vector3 dir = frame * new Vector3(horizontal * Mathf.Cos(azimuth), sinEl, horizontal * Mathf.Sin(azimuth));
 
-                Fire(calculator, ammo, origin, dir, profileId, weapon, Random.Range(speedMin, speedMax), inBand ? DebugLines.Band : DebugLines.Stray);
+                Fire(calculator, ammo, origin, dir, raidId, weapon, Random.Range(speedMin, speedMax), inBand ? DebugLines.Band : DebugLines.Stray);
                 fired++;
                 firedThisFrame++;
             }
